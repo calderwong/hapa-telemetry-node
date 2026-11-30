@@ -20,7 +20,11 @@ from .models import (
     NodeInfo, NodeRegistration, NodeTelemetry, NodeGraph,
     GraphNode, GraphEdge, NodeStatus, RelationshipType
 )
-from .database import Database
+from .database import (
+    Database,
+    DEFAULT_TELEMETRY_HISTORY_LIMIT,
+    MAX_TELEMETRY_HISTORY_LIMIT,
+)
 from .auth import TokenAuth
 from .discovery import NodeDiscovery
 from .collector import TelemetryCollector
@@ -36,16 +40,47 @@ discovery = None
 collector = None
 registry = NodeRegistry()
 janus_bridge_task = None
+collector_task = None
 
 
 def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
+def _env_bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _public_node(node: NodeInfo) -> Dict[str, Any]:
+    """Return node registration state without credential material or references."""
+    value = node.model_dump(exclude={"token", "credential_ref"})
+    value["credential_configured"] = bool(node.credential_ref or node.token)
+    return value
+
+
+def _create_collector(database: Database) -> TelemetryCollector:
+    return TelemetryCollector(
+        database,
+        interval=_env_bounded_int("HAPA_TELEMETRY_COLLECT_INTERVAL", 10, 1, 86400),
+        retention_enabled=_env_truthy("HAPA_TELEMETRY_RETENTION_ENABLED"),
+        retention_days=_env_bounded_int("HAPA_TELEMETRY_RETENTION_DAYS", 7, 1, 3650),
+        retention_interval_seconds=_env_bounded_int(
+            "HAPA_TELEMETRY_RETENTION_INTERVAL", 3600, 60, 86400
+        ),
+        retention_batch_size=_env_bounded_int(
+            "HAPA_TELEMETRY_RETENTION_BATCH_SIZE", 1000, 1, 10000
+        ),
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager"""
-    global discovery, collector, janus_bridge_task
+    global discovery, collector, janus_bridge_task, collector_task
     disable_bg = _env_truthy("HAPA_TELEMETRY_DISABLE_BG_TASKS")
     
     # Startup
@@ -68,11 +103,8 @@ async def lifespan(app: FastAPI):
         await discovery.start()
 
         # Start telemetry collector
-        collector = TelemetryCollector(
-            db,
-            interval=int(os.environ.get("HAPA_TELEMETRY_COLLECT_INTERVAL", 10)),
-        )
-        asyncio.create_task(collector.start())
+        collector = _create_collector(db)
+        collector_task = asyncio.create_task(collector.start())
 
         # Run initial discovery
         asyncio.create_task(discovery.discover_all())
@@ -102,6 +134,7 @@ async def lifespan(app: FastAPI):
     else:
         discovery = None
         collector = None
+        collector_task = None
         janus_bridge_task = None
     
     logger.info("Telemetry node started")
@@ -115,6 +148,13 @@ async def lifespan(app: FastAPI):
             await janus_bridge_task
         except asyncio.CancelledError:
             pass
+    if collector_task:
+        collector_task.cancel()
+        try:
+            await collector_task
+        except asyncio.CancelledError:
+            pass
+        collector_task = None
     if collector:
         await collector.stop()
     if discovery:
@@ -164,7 +204,26 @@ async def capabilities():
         "api_version": "1.0.0",
         "node_id": "telemetry-node",
         "discovery_methods": ["mdns", "port_scan", "registry", "manual"],
-        "telemetry_interval": int(os.environ.get("HAPA_TELEMETRY_COLLECT_INTERVAL", 10)),
+        "telemetry_interval": collector.interval if collector else _env_bounded_int(
+            "HAPA_TELEMETRY_COLLECT_INTERVAL", 10, 1, 86400
+        ),
+        "history_limit": {
+            "default": DEFAULT_TELEMETRY_HISTORY_LIMIT,
+            "maximum": MAX_TELEMETRY_HISTORY_LIMIT,
+        },
+        "freshness": {
+            "current_projection": True,
+            "stale_after_missed_windows": 2,
+            "source_timestamp_required_for_contract_nodes": True,
+            "host_metric_fallback_for_contract_nodes": False,
+        },
+        "retention": {
+            "enabled": bool(collector and collector.retention_enabled),
+            "days": collector.retention_days if collector else 7,
+            "interval_seconds": collector.retention_interval_seconds if collector else 3600,
+            "batch_size": collector.retention_batch_size if collector else 1000,
+            "vacuum": False,
+        },
         "supported_operations": [
             "discover",
             "monitor",
@@ -739,14 +798,23 @@ async def list_nodes(active_only: bool = False) -> List[Dict[str, Any]]:
     # Enrich with latest telemetry
     result = []
     for node in nodes:
-        telemetry = await db.get_latest_telemetry(node.node_id)
-        node_dict = node.model_dump()
+        telemetry = await db.get_current_telemetry(node.node_id)
+        node_dict = _public_node(node)
         
         if telemetry:
             node_dict["status"] = telemetry.status.value
             node_dict["health"] = telemetry.health.model_dump()
             node_dict["metrics"] = telemetry.metrics.model_dump()
             node_dict["last_telemetry"] = telemetry.timestamp.isoformat()
+            node_dict["freshness"] = {
+                "state": telemetry.freshness_state,
+                "age_seconds": telemetry.health.age_seconds,
+                "threshold_seconds": telemetry.freshness_threshold_seconds,
+                "reason": telemetry.reason,
+                "source_observed_at": telemetry.source_observed_at.isoformat()
+                if telemetry.source_observed_at
+                else None,
+            }
         else:
             node_dict["status"] = NodeStatus.UNKNOWN.value
         
@@ -756,35 +824,46 @@ async def list_nodes(active_only: bool = False) -> List[Dict[str, Any]]:
 
 
 @app.get("/v1/nodes/{node_id}", dependencies=[Depends(auth.verify_token)])
-async def get_node(node_id: str) -> Dict[str, Any]:
+async def get_node(
+    node_id: str,
+    history_limit: int = DEFAULT_TELEMETRY_HISTORY_LIMIT,
+) -> Dict[str, Any]:
     """Get node details"""
     node = await db.get_node(node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
     
-    node_dict = node.model_dump()
+    node_dict = _public_node(node)
     
     # Add latest telemetry
-    telemetry = await db.get_latest_telemetry(node_id)
+    telemetry = await db.get_current_telemetry(node_id)
     if telemetry:
         node_dict["telemetry"] = telemetry.model_dump()
     
     # Add telemetry history
-    history = await db.get_telemetry_history(node_id, hours=1)
+    history = await db.get_telemetry_history(
+        node_id,
+        hours=1,
+        limit=history_limit,
+    )
     node_dict["history"] = history
     
     return node_dict
 
 
 @app.get("/v1/telemetry/{node_id}", dependencies=[Depends(auth.verify_token)])
-async def get_telemetry(node_id: str, hours: int = 1) -> Dict[str, Any]:
+async def get_telemetry(
+    node_id: str,
+    hours: int = 1,
+    limit: int = DEFAULT_TELEMETRY_HISTORY_LIMIT,
+) -> Dict[str, Any]:
     """Get node telemetry"""
     node = await db.get_node(node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
     
-    latest = await db.get_latest_telemetry(node_id)
-    history = await db.get_telemetry_history(node_id, hours=hours)
+    latest = await db.get_current_telemetry(node_id)
+    history = await db.get_telemetry_history(node_id, hours=hours, limit=limit)
     
     return {
         "node_id": node_id,
@@ -796,6 +875,26 @@ async def get_telemetry(node_id: str, hours: int = 1) -> Dict[str, Any]:
 @app.post("/v1/discovery/register", dependencies=[Depends(auth.verify_token)])
 async def register_node(registration: NodeRegistration) -> Dict[str, Any]:
     """Register a node manually"""
+    if registration.node_id == "hapa-red-team-node" and registration.token:
+        raise HTTPException(
+            status_code=400,
+            detail="Hapa Red Team requires a non-secret credential_ref; its admin token may not be copied into Telemetry.",
+        )
+    if registration.credential_ref and not re.fullmatch(
+        r"env:[A-Z][A-Z0-9_]{2,127}", registration.credential_ref
+    ):
+        raise HTTPException(status_code=400, detail="credential_ref must use an env:NAME reference")
+    metadata = dict(registration.metadata)
+    if registration.node_id == "hapa-red-team-node":
+        metadata.update(
+            {
+                "telemetry_contract_required": True,
+                "collection_interval_seconds": _env_bounded_int(
+                    "HAPA_TELEMETRY_COLLECT_INTERVAL", 10, 1, 86400
+                ),
+                "stale_after_missed_windows": 2,
+            }
+        )
     node_info = NodeInfo(
         node_id=registration.node_id,
         service_type=registration.service_type,
@@ -804,14 +903,15 @@ async def register_node(registration: NodeRegistration) -> Dict[str, Any]:
         description=registration.description,
         auth_required=registration.auth_required,
         token=registration.token,
-        metadata=registration.metadata
+        credential_ref=registration.credential_ref,
+        metadata=metadata,
     )
     
     await db.register_node(node_info)
     
-    # Try to collect initial telemetry
+    # Try to collect initial telemetry without holding the registration response open.
     if collector:
-        await collector._collect_node_telemetry(node_info)
+        asyncio.create_task(collector._collect_node_telemetry(node_info))
     
     return {"status": "registered", "node_id": registration.node_id}
 
@@ -838,7 +938,7 @@ async def get_graph() -> NodeGraph:
     
     # Create graph nodes
     for i, node in enumerate(nodes):
-        telemetry = await db.get_latest_telemetry(node.node_id)
+        telemetry = await db.get_current_telemetry(node.node_id)
         
         graph_nodes.append(GraphNode(
             id=node.node_id,

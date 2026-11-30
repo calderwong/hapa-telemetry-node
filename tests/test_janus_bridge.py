@@ -102,6 +102,7 @@ def test_build_janus_snapshot_marks_online_node_ok():
     telemetry = NodeTelemetry(
         node_id="llada-node",
         status=NodeStatus.ONLINE,
+        freshness_state="fresh",
         health=NodeHealth(status=HealthStatus.HEALTHY, message="ready"),
     )
 

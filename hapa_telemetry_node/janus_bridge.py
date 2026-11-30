@@ -44,7 +44,12 @@ def build_janus_snapshot(node: NodeInfo, telemetry: Optional[NodeTelemetry]) -> 
         health_status = telemetry.health.status.value if hasattr(telemetry.health.status, "value") else str(telemetry.health.status)
 
     status = telemetry.status if telemetry else NodeStatus.UNKNOWN
-    ok = bool(status == NodeStatus.ONLINE and health_status == HealthStatus.HEALTHY.value)
+    ok = bool(
+        status == NodeStatus.ONLINE
+        and health_status == HealthStatus.HEALTHY.value
+        and telemetry
+        and telemetry.freshness_state not in {"stale", "unavailable", "unknown"}
+    )
 
     error = None
     if telemetry is None:
@@ -66,6 +71,8 @@ def build_janus_snapshot(node: NodeInfo, telemetry: Optional[NodeTelemetry]) -> 
             "auth_required": node.auth_required,
             "last_seen": node.last_seen.isoformat() if node.last_seen else None,
             "node_metadata": node.metadata,
+            "freshness_state": telemetry.freshness_state if telemetry else "unknown",
+            "freshness_reason": telemetry.reason if telemetry else "no_telemetry",
         },
         "telemetry": {
             "timestamp": telemetry.timestamp.isoformat() if telemetry and telemetry.timestamp else None,
@@ -99,7 +106,7 @@ async def push_snapshots_once(
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         for node in nodes:
-            telemetry = await db.get_latest_telemetry(node.node_id)
+            telemetry = await db.get_current_telemetry(node.node_id)
             snapshot = build_janus_snapshot(node, telemetry)
             try:
                 resp = await client.post(

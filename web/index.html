@@ -729,14 +729,17 @@
             animation: none;
         }
         
-        .node-status.degraded {
+        .node-status.degraded,
+        .node-status.stale {
             background: linear-gradient(135deg, rgba(255, 165, 0, 0.2), rgba(255, 165, 0, 0.1));
             color: var(--status-warning);
             border: 1px solid rgba(255, 165, 0, 0.3);
         }
         
-        .node-status.degraded::before {
+        .node-status.degraded::before,
+        .node-status.stale::before {
             background: var(--status-warning);
+            animation: none;
         }
         
         .empty-state {
@@ -2974,7 +2977,7 @@
             const activeNodes = nodes.filter(n => n.status === 'online');
             const totalNodes = nodes.length;
             
-            // Astros: Truth-safe global indicators
+            // Hapa Neoblade: Truth-safe global indicators
             const sysValue = document.getElementById('global-sys');
             const netValue = document.getElementById('global-net');
             
@@ -3030,15 +3033,16 @@
                 const metrics = node.metrics || {};
                 const health = node.health || {};
                 const status = node.status || 'unknown';
+                const freshness = node.freshness || {};
                 
-                // Astros: Semantic status colors
+                // Hapa Neoblade: Semantic status colors
                 const cpuColor = metrics.cpu_percent > 80 ? 'critical' : 
                                 metrics.cpu_percent > 60 ? 'warning' : 'blue';
                 
                 const memColor = metrics.memory_percent > 80 ? 'critical' : 
                                metrics.memory_percent > 60 ? 'warning' : 'blue';
                 
-                // Astros: Truth-safe metric values
+                // Hapa Neoblade: Truth-safe metric values
                 const cpuVal = metrics.cpu_percent !== undefined ? `${metrics.cpu_percent.toFixed(1)}%` : '—';
                 const memVal = metrics.memory_mb !== undefined ? `${metrics.memory_mb}MB` : '—';
                 
@@ -3052,6 +3056,7 @@
                         <div style="margin-bottom: 1rem;">
                             <span class="node-status ${status}">${status}</span>
                             ${density !== 'minimal' && health.message ? `<small style="color: var(--text-secondary); margin-left: 0.5rem;">${health.message}</small>` : ''}
+                            ${density !== 'minimal' && freshness.reason ? `<small style="color: var(--status-warning); margin-left: 0.5rem;">${freshness.reason}</small>` : ''}
                         </div>
 
                         ${density !== 'minimal' ? `
@@ -3476,7 +3481,7 @@
                 circle.setAttribute('cy', node.y);
                 circle.setAttribute('r', isNavigate ? '24' : '16');
                 
-                // Astros: Status colors
+                // Hapa Neoblade: Status colors
                 const color = node.status === 'online' ? 'var(--status-success)' : 
                               node.status === 'offline' ? 'var(--status-error)' : 'var(--text-secondary)';
                 
@@ -3579,11 +3584,14 @@
 
             // Populate Health
             const health = node.health || {};
+            const freshness = node.freshness || {};
             const lastPing = node.last_telemetry || node.last_seen || null;
             document.getElementById('inspector-health').innerHTML = `
                 <div class="detail-item"><span class="detail-label">Status:</span><span class="detail-value node-status ${node.status}">${node.status}</span></div>
                 <div class="detail-item"><span class="detail-label">Health:</span><span class="detail-value" style="color:var(--status-${health.status === 'healthy' ? 'success' : 'warning'})">${health.status || 'UNKNOWN'}</span></div>
                 ${health.message ? `<div class="detail-item"><span class="detail-label">Message:</span><span class="detail-value">${health.message}</span></div>` : ''}
+                <div class="detail-item"><span class="detail-label">Freshness:</span><span class="detail-value">${freshness.state || 'unknown'}${freshness.age_seconds !== null && freshness.age_seconds !== undefined ? ` (${Math.round(freshness.age_seconds)}s old)` : ''}</span></div>
+                ${freshness.reason ? `<div class="detail-item"><span class="detail-label">Reason:</span><span class="detail-value">${freshness.reason}</span></div>` : ''}
                 <div class="detail-item"><span class="detail-label">Last Ping:</span><span class="detail-value">${lastPing ? new Date(lastPing).toLocaleTimeString() : 'NEVER'}</span></div>
             `;
 

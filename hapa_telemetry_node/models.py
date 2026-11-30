@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 class NodeStatus(str, Enum):
     ONLINE = "online"
     DEGRADED = "degraded"
+    STALE = "stale"
     OFFLINE = "offline"
     UNKNOWN = "unknown"
 
@@ -43,6 +44,10 @@ class NodeHealth(BaseModel):
     uptime_seconds: Optional[int] = None
     last_activity: Optional[datetime] = None
     message: Optional[str] = None
+    observed_at: Optional[datetime] = None
+    freshness_threshold_seconds: Optional[float] = None
+    age_seconds: Optional[float] = None
+    reason: Optional[str] = None
 
 
 class NodeMetrics(BaseModel):
@@ -90,6 +95,11 @@ class NodeRelationships(BaseModel):
 class NodeTelemetry(BaseModel):
     node_id: str
     timestamp: datetime = Field(default_factory=datetime.utcnow)
+    collected_at: Optional[datetime] = None
+    source_observed_at: Optional[datetime] = None
+    freshness_threshold_seconds: Optional[float] = None
+    freshness_state: str = "unknown"
+    reason: Optional[str] = None
     status: NodeStatus = NodeStatus.UNKNOWN
     health: NodeHealth = Field(default_factory=NodeHealth)
     metrics: NodeMetrics = Field(default_factory=NodeMetrics)
@@ -104,7 +114,11 @@ class NodeInfo(BaseModel):
     display_name: Optional[str] = None
     description: Optional[str] = None
     auth_required: bool = True
-    token: Optional[str] = None
+    # Legacy target tokens remain readable by the collector for existing node
+    # registrations, but are excluded from every model dump. New security
+    # integrations use a non-secret credential reference instead.
+    token: Optional[str] = Field(default=None, exclude=True)
+    credential_ref: Optional[str] = Field(default=None, exclude=True)
     discovered_at: datetime = Field(default_factory=datetime.utcnow)
     last_seen: datetime = Field(default_factory=datetime.utcnow)
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -118,6 +132,7 @@ class NodeRegistration(BaseModel):
     description: Optional[str] = None
     auth_required: bool = True
     token: Optional[str] = None
+    credential_ref: Optional[str] = None
     capabilities: Optional[NodeCapabilities] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 

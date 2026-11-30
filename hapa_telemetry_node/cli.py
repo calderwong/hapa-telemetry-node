@@ -859,7 +859,11 @@ async def _show_graph():
 @click.option('--node-id', help='Node ID')
 @click.option('--service-type', default='api', help='Service type')
 @click.option('--display-name', help='Display name')
-def register(base_url, node_id, service_type, display_name):
+@click.option(
+    '--credential-ref',
+    help='Non-secret credential reference such as env:HAPA_RED_TEAM_TELEMETRY_TOKEN',
+)
+def register(base_url, node_id, service_type, display_name, credential_ref):
     """Register a node manually"""
     import httpx
     
@@ -880,7 +884,8 @@ def register(base_url, node_id, service_type, display_name):
         "node_id": node_id,
         "service_type": service_type,
         "base_url": base_url,
-        "display_name": display_name or node_id
+        "display_name": display_name or node_id,
+        "credential_ref": credential_ref,
     }
     
     try:

@@ -39,6 +39,11 @@ class NodeDefinition:
         self.capabilities = data.get("capabilities", [])
         self.auto_start = data.get("auto_start", False)
         self.requirements = data.get("requirements", {})
+        self.canonical_id = data.get("canonical_id", self.node_type)
+        self.aliases = data.get("aliases", [])
+        self.implementation_root = data.get("implementation_root")
+        self.source_manifest = data.get("source_manifest")
+        self.docs = data.get("docs", {})
         
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -50,7 +55,12 @@ class NodeDefinition:
             "auth_type": self.auth_type,
             "capabilities": self.capabilities,
             "auto_start": self.auto_start,
-            "requirements": self.requirements
+            "requirements": self.requirements,
+            "canonical_id": self.canonical_id,
+            "aliases": self.aliases,
+            "implementation_root": self.implementation_root,
+            "source_manifest": self.source_manifest,
+            "docs": self.docs,
         }
 
 
@@ -122,8 +132,9 @@ class NodeRegistry:
     def _save_registry(self):
         """Save registry to disk"""
         data = {
-            "version": "1.0.0",
+            "version": "1.1.0",
             "updated_at": datetime.utcnow().isoformat(),
+            "source": "source-owned hapa-node.json manifests plus preserved manual definitions",
             "nodes": {
                 node_type: defn.to_dict()
                 for node_type, defn in self.definitions.items()
